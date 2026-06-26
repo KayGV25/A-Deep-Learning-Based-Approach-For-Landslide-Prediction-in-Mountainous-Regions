@@ -3,20 +3,21 @@ import random
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, TensorDataset
 from torch.amp import autocast, GradScaler
 from torchvision import models
 from torch.optim.swa_utils import AveragedModel, update_bn
 from typing import Dict, List, Optional, Tuple
 import torch.nn.functional as F
 from torch.utils.data import Dataset
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, StratifiedKFold
 import kornia as K
 from copy import deepcopy
 from tqdm import tqdm
 import math
 from collections import Counter
 import os
+import json
 from sampling import make_weighted_random_sampler
 
 IMG_SIZE = 224
@@ -30,10 +31,12 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 DATASET_DIR = "/home/islab/data/khuong/final_dataset_dat" # change if needed
-# DATASET_DIR = "/home/islab/data/khuong/final_dataset_gray_dat" # change if needed
+# DATASET_DIR = "/home/islab/data/khuong/hr-gldd_dat" # change if needed
+# DATASET_DIR = "/home/islab/data/khuong/final_dataset_dat_2" # change if needed
 # DATASET_DIR = "/home/islab/data/khuong/bijie_dat" # change if needed
 # DATASET_DIR = "/home/islab/data/khuong/bijie_binary_dat" # change if needed
 MODEL_DIR = "/home/islab/data/khuong/models"
+# MODEL_DIR = "/home/islab/data/khuong/models/hr-gldd"
 # MODEL_DIR = "/home/islab/data/khuong/models/gray"
 # MODEL_DIR = "/home/islab/data/khuong/models/bijie"
 # MODEL_DIR = "/home/islab/data/khuong/models/bijie_binary"
@@ -137,6 +140,94 @@ class SCAM3DPlus(nn.Module):
 
         # ✅ residual attention (VERY important)
         return x + x * attn
+
+class EfficientNetFeature(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        m = models.efficientnet_b3(weights="IMAGENET1K_V1")
+        in_features = m.classifier[1].in_features
+
+        # load finetuned weights from the best fold checkpoint
+        m.classifier[1] = nn.Linear(in_features, NUM_CLASSES)
+        m.load_state_dict(
+            load_best_checkpoint_state("efficientnet_b3")
+        )
+
+        self.features = m.features
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+
+        self.out_dim = in_features   # 1536
+
+    def forward(self, x):
+        x = self.features(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+
+        return x
+    
+class ResNetFeature(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        m = models.resnet18(weights="IMAGENET1K_V1")
+        m.fc = nn.Linear(m.fc.in_features, NUM_CLASSES)
+
+        m.load_state_dict(
+            load_best_checkpoint_state("resnet18")
+        )
+
+        self.backbone = nn.Sequential(
+            m.conv1,
+            m.bn1,
+            m.relu,
+            m.maxpool,
+
+            m.layer1,
+            m.layer2,
+            m.layer3,
+            m.layer4,
+
+            m.avgpool
+        )
+
+        self.out_dim = 512
+
+    def forward(self, x):
+        x = self.backbone(x)
+        x = torch.flatten(x, 1)
+
+        return x
+    
+class MobileNetFeature(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        m = models.mobilenet_v3_small(
+            weights="IMAGENET1K_V1"
+        )
+
+        m.classifier[3] = nn.Linear(
+            m.classifier[3].in_features,
+            NUM_CLASSES
+        )
+
+        m.load_state_dict(
+            load_best_checkpoint_state("mobilenet")
+        )
+
+        self.features = m.features
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+
+        self.out_dim = 576
+
+    def forward(self, x):
+
+        x = self.features(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+
+        return x
 
 class CrossAttentionFusion(nn.Module):
     def __init__(self, dim=256, heads=4):
@@ -249,6 +340,107 @@ class StackedEnsemble(nn.Module):
 
         # Meta classifier
         out = self.meta(stacked)
+        
+        return out
+
+class FeatureFusionEnsemble(nn.Module):
+
+    def __init__(self, num_classes=3, embed_dim=256):
+        super().__init__()
+
+        self.effnet = EfficientNetFeature()
+        self.resnet = ResNetFeature()
+        self.mobilenet = MobileNetFeature()
+
+        # freeze backbones
+        for m in [self.effnet,
+                  self.resnet,
+                  self.mobilenet]:
+
+            for p in m.parameters():
+                p.requires_grad = False
+
+        # project features to common dimension
+
+        self.proj1 = nn.Linear(
+            self.effnet.out_dim,
+            embed_dim
+        )
+
+        self.proj2 = nn.Linear(
+            self.resnet.out_dim,
+            embed_dim
+        )
+
+        self.proj3 = nn.Linear(
+            self.mobilenet.out_dim,
+            embed_dim
+        )
+
+        # cross-model interaction
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=embed_dim,
+            nhead=4,
+            dim_feedforward=embed_dim * 4,
+            dropout=0.1,
+            batch_first=True
+        )
+
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=2
+        )
+
+        # learn model importance
+
+        self.attn_pool = nn.Linear(embed_dim, 1)
+
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(embed_dim),
+
+            nn.Linear(embed_dim, 128),
+            nn.GELU(),
+            nn.Dropout(0.3),
+
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+
+        # feature extraction
+
+        f1 = self.effnet(x)
+        f2 = self.resnet(x)
+        f3 = self.mobilenet(x)
+
+        # projection
+
+        f1 = self.proj1(f1)
+        f2 = self.proj2(f2)
+        f3 = self.proj3(f3)
+
+        # create tokens
+
+        tokens = torch.stack(
+            [f1, f2, f3],
+            dim=1
+        )                    # (B,3,D)
+
+        # interaction
+
+        tokens = self.transformer(tokens)
+
+        # learned pooling
+
+        w = torch.softmax(
+            self.attn_pool(tokens),
+            dim=1
+        )                    # (B,3,1)
+
+        fused = (w * tokens).sum(dim=1)
+
+        out = self.classifier(fused)
 
         return out
     
@@ -1543,6 +1735,9 @@ def build_model(name):
         m.fc = nn.Linear(m.fc.in_features, NUM_CLASSES)
         return m
     
+    elif name == "lrsenet":
+        return FeatureFusionEnsemble(num_classes=NUM_CLASSES)
+    
     elif name == "mobilenet":
         try:
             m = models.mobilenet_v3_small(weights="IMAGENET1K_V1")
@@ -1991,6 +2186,27 @@ def compute_class_weights(y_array, indices, num_classes=3):
     print("Class counts:", counts)
     print("Class weights:", weights)
     return weights
+
+
+def resolve_best_checkpoint(model_name: str) -> Optional[str]:
+    paths = [
+        f"{MODEL_DIR}/{model_name}_full.pth",
+        f"{MODEL_DIR}/{model_name}_best.pth",
+    ]
+    for path in paths:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def load_best_checkpoint_state(model_name: str):
+    path = resolve_best_checkpoint(model_name)
+    if path is None:
+        raise FileNotFoundError(
+            f"No best checkpoint found for {model_name}. "
+            f"Searched: {MODEL_DIR}/{model_name}_best.pth"
+        )
+    return torch.load(path)
 
 class FocalLoss(nn.Module):
     """
@@ -2760,12 +2976,17 @@ def tta_predict(model, x):
 #     return best_state, best_val_loss, best_val_acc, history
 
 
-def hero_train(model_name, train_loader, val_loader, device, epochs,
-               use_amp=True, accum_steps=3):
+def hero_train(model_name, train_loader, val_loader=None, device=DEVICE, epochs=EPOCHS,
+               use_amp=True, accum_steps=3, train_indices=None, initial_state_dict=None,
+               save_path=None):
     print(f"\n===== Training {model_name} =====")
 
     model = build_model(model_name).to(device)
-    class_weights = compute_class_weights(y, train_idx, NUM_CLASSES).to(device)
+    if initial_state_dict is not None:
+        model.load_state_dict(initial_state_dict)
+    # allow fold-specific class weight computation
+    weights_idx = train_indices if train_indices is not None else train_idx
+    class_weights = compute_class_weights(y, weights_idx, NUM_CLASSES).to(device)
 
     if torch.cuda.device_count() > 1:
         print(f"Using DataParallel with {torch.cuda.device_count()} GPUs")
@@ -2862,7 +3083,7 @@ def hero_train(model_name, train_loader, val_loader, device, epochs,
         return (kl1 + kl2) / 2.0
 
     best_state, best_val_loss, best_val_acc = None, float("inf"), 0.0
-    save_path = f"{MODEL_DIR}/{model_name}_best.pth"
+    save_path = save_path if save_path is not None else f"{MODEL_DIR}/{model_name}_best.pth"
     history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
     global_step = 0
 
@@ -2963,6 +3184,13 @@ def hero_train(model_name, train_loader, val_loader, device, epochs,
         train_loss = total_loss / max(total, 1)
         train_acc  = correct   / max(total, 1)
 
+        if val_loader is None:
+            history["train_loss"].append(train_loss)
+            history["train_acc"].append(train_acc)
+            print(f"[{model_name}] Epoch {epoch+1} | "
+                  f"Train loss={train_loss:.4f} acc={train_acc:.4f} | no validation")
+            continue
+
         # ── VALIDATION: EMA only (SWA needs update_bn before it's reliable) ──
         ema_model.eval()
         val_loss_sum, v_correct_fast, v_correct_tta, v_total = 0.0, 0, 0, 0
@@ -3021,8 +3249,16 @@ def hero_train(model_name, train_loader, val_loader, device, epochs,
                     print(">>> Early stopping triggered")
                     break
 
+    # If no validation loader was provided, ensure we have a final saved state
+    if val_loader is None and best_state is None:
+        best_state = {k: v.cpu() for k, v in ema_model.state_dict().items()}
+        best_val_loss = None
+        best_val_acc = 0.0
+        torch.save(clean_state_dict(best_state), save_path)
+        print(f">>> Training completed (no val). Model saved to {save_path}")
+
     # ── FINAL SWA EVALUATION (proper BN update first) ─────────────────
-    if swa_active:
+    if swa_active and val_loader is not None:
         print(">>> Updating SWA BatchNorm stats (full train pass)...")
         update_bn(train_loader, swa_model, device=device)
         swa_model.eval()
@@ -3047,8 +3283,327 @@ def hero_train(model_name, train_loader, val_loader, device, epochs,
 
     return best_state, best_val_loss, best_val_acc, history
 
-def hero_train_ensemble(model_name, train_loader, val_loader, device, epochs=40,
-                        use_amp=True):
+
+# ---------------- K-FOLD STACKING UTILITIES ----------------
+def train_meta_model(oof_preds, labels, num_classes=NUM_CLASSES, device=DEVICE, epochs=30):
+    input_dim = oof_preds.shape[1]
+    meta = nn.Sequential(
+        nn.Linear(input_dim, 32),
+        nn.ReLU(),
+        nn.Dropout(0.2),
+        nn.Linear(32, 16),
+        nn.ReLU(),
+        nn.Linear(16, num_classes)
+    ).to(device)
+
+    labels_arr = np.asarray(labels)
+    class_weights = compute_class_weights(labels_arr, np.arange(len(labels_arr)), num_classes=num_classes).to(device)
+    print(f"[meta] class weights: {class_weights.tolist()}")
+
+    # Convert OOF logits to per-model softmax probabilities before meta training
+    oof_preds_soft = np.zeros_like(oof_preds, dtype=np.float32)
+    for i in range(oof_preds.shape[1] // num_classes):
+        start = i * num_classes
+        end = start + num_classes
+        block = torch.tensor(oof_preds[:, start:end], dtype=torch.float32)
+        oof_preds_soft[:, start:end] = torch.softmax(block, dim=1).cpu().numpy()
+
+    ds = TensorDataset(torch.tensor(oof_preds_soft, dtype=torch.float32), torch.tensor(labels_arr, dtype=torch.long))
+    loader = DataLoader(ds, batch_size=512, shuffle=True)
+
+    opt = torch.optim.AdamW(meta.parameters(), lr=1e-3, weight_decay=1e-3)
+    crit = nn.CrossEntropyLoss(weight=class_weights)
+
+    meta.train()
+    for epoch in range(epochs):
+        total, correct = 0, 0
+        loss_sum = 0.0
+        for xb, yb in loader:
+            xb, yb = xb.to(device), yb.to(device)
+            logits = meta(xb)
+            loss = crit(logits, yb)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+            loss_sum += loss.item() * xb.size(0)
+            correct += (logits.argmax(dim=1) == yb).sum().item()
+            total += xb.size(0)
+
+        acc = correct / max(total, 1)
+        print(f"[meta] Epoch {epoch+1}/{epochs} loss={loss_sum/ max(total,1):.4f} acc={acc:.4f}")
+
+    return meta.state_dict()
+
+
+def kfold_stacking(base_models, n_splits=5, device=DEVICE, epochs=EPOCHS, meta_epochs=30,
+                    retrain_final=False, retrain_epochs=20):
+    """
+    Perform K-fold stacking over `base_models` using `full_dataset`/`y`/`indices` defined above.
+
+    This will:
+    1) Generate OOF logits for each base model (raw logits, not softmax).
+    2) Train a small meta-classifier on the OOF logits.
+    3) Assemble `stack_ensembled` from the best fold checkpoint of each base model.
+    4) Assemble `lrsenet` (FeatureFusionEnsemble) from the same best fold checkpoints.
+    5) Optionally retrain base models, stack_ensembled, and lrsenet on the full dataset.
+
+    Usage (example, commented below):
+        base_models = ["efficientnet_b3", "resnet18", "mobilenet"]
+        kfold_stacking(base_models, n_splits=5, retrain_final=True, retrain_epochs=20)
+    """
+
+    num_samples = len(full_dataset)
+    oof_preds = np.zeros((num_samples, NUM_CLASSES * len(base_models)), dtype=np.float32)
+
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
+    times = {
+        "meta": None,
+        "oof": {},
+        "best_fold": {},
+        "assembly": None,
+        "assembly_lrsenet": None,
+        "retrain_full": None,
+    }
+    best_checkpoint = {}
+
+    for model_idx, model_name in enumerate(base_models):
+        print(f"\n=== OOF for base model: {model_name} ===")
+        times["oof"][model_name] = []
+        for fold, (train_idx_fold, val_idx_fold) in enumerate(skf.split(indices, y)):
+            print(f"Training {model_name} fold {fold+1}/{n_splits}")
+
+            train_ds = Subset(full_dataset, train_idx_fold)
+            val_ds = Subset(full_dataset, val_idx_fold)
+
+            train_sampler = make_weighted_random_sampler(y_array=y, indices=train_idx_fold, num_classes=NUM_CLASSES, seed=SEED)
+
+            train_loader = DataLoader(
+                train_ds,
+                batch_size=BATCH_SIZE,
+                sampler=train_sampler,
+                num_workers=NUM_WORKERS,
+                pin_memory=True,
+                persistent_workers=True,
+            )
+
+            val_loader = DataLoader(
+                val_ds,
+                batch_size=BATCH_SIZE,
+                shuffle=False,
+                num_workers=NUM_WORKERS,
+                pin_memory=True,
+                persistent_workers=True,
+            )
+
+            t_fold0 = time.time()
+            best_state, _, fold_val_acc, _ = hero_train(
+                model_name=model_name,
+                train_loader=train_loader,
+                val_loader=val_loader,
+                device=device,
+                epochs=epochs,
+                train_indices=train_idx_fold,
+            )
+            t_fold1 = time.time()
+            fold_time = t_fold1 - t_fold0
+            times["oof"][model_name].append({
+                "fold": fold + 1,
+                "time": float(fold_time),
+                "val_acc": float(fold_val_acc),
+            })
+            print(f"  Fold {fold+1} train time: {fold_time:.2f}s | val_acc={fold_val_acc:.4f}")
+
+            fold_best_path = f"{MODEL_DIR}/{model_name}_fold{fold+1}_best.pth"
+            torch.save(clean_state_dict(best_state), fold_best_path)
+            print(f"  Saved fold checkpoint: {fold_best_path}")
+
+            # load best and predict on holdout fold
+            model = build_model(model_name).to(device)
+            model.load_state_dict(best_state)
+            model.eval()
+
+            fold_logits = []
+            with torch.no_grad():
+                for xb, _ in val_loader:
+                    xb = xb.to(device)
+                    logits = model(xb)
+                    logits = torch.nan_to_num(logits, nan=0.0, posinf=50.0, neginf=-50.0)
+                    fold_logits.append(logits.cpu().numpy())
+
+            fold_logits = np.concatenate(fold_logits, axis=0)
+            oof_preds[val_idx_fold, model_idx * NUM_CLASSES:(model_idx + 1) * NUM_CLASSES] = fold_logits
+
+    # Save OOF preds for analysis
+    np.save(f"{MODEL_DIR}/oof_preds.npy", oof_preds)
+    print(f">>> OOF predictions saved to {MODEL_DIR}/oof_preds.npy")
+
+    # Train meta-classifier on OOF logits
+    print("\n=== Training meta-classifier ===")
+    t0 = time.time()
+    meta_state = train_meta_model(oof_preds, y, num_classes=NUM_CLASSES, device=device, epochs=meta_epochs)
+    t1 = time.time()
+    meta_time = t1 - t0
+    torch.save(meta_state, f"{MODEL_DIR}/meta_classifier.pth")
+    print(f">>> Meta classifier saved to {MODEL_DIR}/meta_classifier.pth")
+    print(f">>> Meta training time: {meta_time:.2f}s")
+    times["meta"] = float(meta_time)
+
+    # Train stacked ensemble from best fold checkpoints
+    print("\n=== Assembling StackedEnsemble from best fold checkpoints ===")
+    for model_name in base_models:
+        model_folds = times["oof"][model_name]
+        best_fold = max(model_folds, key=lambda x: x["val_acc"])
+        fold_path = f"{MODEL_DIR}/{model_name}_fold{best_fold['fold']}_best.pth"
+        final_best_path = f"{MODEL_DIR}/{model_name}_best.pth"
+        best_checkpoint[model_name] = final_best_path
+        times["best_fold"][model_name] = {
+            "best_fold": int(best_fold["fold"]),
+            "val_acc": float(best_fold["val_acc"]),
+            "time": float(best_fold["time"]),
+            "best_path": final_best_path,
+        }
+        if os.path.exists(fold_path):
+            st = torch.load(fold_path)
+            torch.save(clean_state_dict(st), final_best_path)
+            print(f"  {model_name}: selected fold {best_fold['fold']} with val_acc={best_fold['val_acc']:.4f} and saved best checkpoint to {final_best_path}")
+        else:
+            raise FileNotFoundError(f"Selected best fold checkpoint not found: {fold_path}")
+
+    if retrain_final:
+        print(">>> Retraining base models on the full training set...")
+        full_sampler = make_weighted_random_sampler(
+            y_array=y,
+            indices=indices,
+            num_classes=NUM_CLASSES,
+            seed=SEED,
+        )
+        full_train_loader = DataLoader(
+            full_dataset,
+            batch_size=BATCH_SIZE,
+            sampler=full_sampler,
+            num_workers=NUM_WORKERS,
+            pin_memory=True,
+            persistent_workers=True,
+        )
+
+        times["retrain_full"] = {"base_models": {}, "stack_ensembled": None, "lrsenet": None}
+
+        for model_name in base_models:
+            print(f">>> Retraining full-data {model_name}...")
+            initial_path = best_checkpoint[model_name]
+            model = build_model(model_name).to(device)
+            if os.path.exists(initial_path):
+                model.load_state_dict(torch.load(initial_path))
+
+            full_path = f"{MODEL_DIR}/{model_name}_full.pth"
+            t0 = time.time()
+            _, _, _, _ = hero_train(
+                model_name=model_name,
+                train_loader=full_train_loader,
+                val_loader=None,
+                device=device,
+                epochs=retrain_epochs,
+                train_indices=indices,
+                initial_state_dict=model.state_dict(),
+                save_path=full_path,
+            )
+            t1 = time.time()
+            times["retrain_full"]["base_models"][model_name] = float(t1 - t0)
+            print(f">>> Saved full-data retrained {model_name} to {full_path} in {t1-t0:.2f}s")
+            best_checkpoint[model_name] = full_path
+
+        # Re-assemble stack_ensembled using full-data base weights
+        print(">>> Reassembling stack_ensembled from full-data base models...")
+        stack_ensembled = build_model("stack_ensembled")
+        replacements = [("efficientnet_b3", stack_ensembled.effnet), ("mobilenet", stack_ensembled.mobilenet), ("resnet18", stack_ensembled.resnet)]
+        for bm_name, submod in replacements:
+            path = best_checkpoint[bm_name]
+            if os.path.exists(path):
+                st = torch.load(path)
+                submod.load_state_dict(clean_state_dict(st))
+                print(f"  loaded {path} into stack_ensembled.{bm_name}")
+            else:
+                raise FileNotFoundError(f"Full-data checkpoint not found: {path}")
+        stack_ensembled.meta.load_state_dict(meta_state)
+        full_stack_path = f"{MODEL_DIR}/stack_ensembled_full.pth"
+        t_stack0 = time.time()
+        torch.save(clean_state_dict({k: v.cpu() for k, v in stack_ensembled.state_dict().items()}), full_stack_path)
+        times["retrain_full"]["stack_ensembled"] = float(time.time() - t_stack0)
+        print(f">>> Saved full-data stack_ensembled to {full_stack_path}")
+
+        # Train lrsenet head on full data using the same full-data base weights
+        print(">>> Training lrsenet on full data with full-base feature weights...")
+        t_lrsenet0 = time.time()
+        lrsenet_state, _, _, _ = hero_train_ensemble(
+            model_name="lrsenet",
+            train_loader=full_train_loader,
+            val_loader=None,
+            device=device,
+            epochs=retrain_epochs,
+            use_amp=use_amp if 'use_amp' in locals() else True,
+            initial_state_dict=None,
+            train_indices=indices,
+        )
+        full_lrsenet_path = f"{MODEL_DIR}/lrsenet_full.pth"
+        torch.save(clean_state_dict(lrsenet_state), full_lrsenet_path)
+        times["retrain_full"]["lrsenet"] = float(time.time() - t_lrsenet0)
+        print(f">>> Saved full-data trained lrsenet to {full_lrsenet_path}")
+
+    try:
+        t_assembly_start = time.time()
+
+        ensemble = build_model("stack_ensembled")
+        replacements = [("efficientnet_b3", ensemble.effnet), ("mobilenet", ensemble.mobilenet), ("resnet18", ensemble.resnet)]
+        for bm_name, submod in replacements:
+            path = best_checkpoint[bm_name]
+            if os.path.exists(path):
+                st = torch.load(path)
+                submod.load_state_dict(clean_state_dict(st))
+                print(f"  loaded {path} into ensemble.{bm_name}")
+            else:
+                raise FileNotFoundError(f"Best fold checkpoint not found: {path}")
+
+        ensemble.meta.load_state_dict(meta_state)
+        print("  meta weights loaded into ensemble.meta")
+
+        t_stack_end = time.time()
+        torch.save(clean_state_dict({k: v.cpu() for k, v in ensemble.state_dict().items()}), f"{MODEL_DIR}/stack_ensembled_best.pth")
+        print(f">>> Saved assembled stacked ensemble to {MODEL_DIR}/stack_ensembled_best.pth")
+        stack_assembly_time = t_stack_end - t_assembly_start
+        times["assembly"] = float(stack_assembly_time)
+        print(f">>> Stacked ensemble assembly time: {stack_assembly_time:.2f}s")
+
+        # Assemble FeatureFusionEnsemble (lrsenet) from the same best fold backbones
+        t_lrsenet_start = time.time()
+        lrsenet = build_model("lrsenet")
+        torch.save(clean_state_dict({k: v.cpu() for k, v in lrsenet.state_dict().items()}), f"{MODEL_DIR}/lrsenet_assembled.pth")
+        lrsenet_assembly_time = time.time() - t_lrsenet_start
+        times["assembly_lrsenet"] = float(lrsenet_assembly_time)
+        print(f">>> Saved assembled lrsenet from best base checkpoints to {MODEL_DIR}/lrsenet_assembled.pth")
+        print(f">>> lrsenet assembly time: {lrsenet_assembly_time:.2f}s")
+
+    except Exception as e:
+        print(f">>> warning: failed to assemble stacked ensemble / lrsenet: {e}")
+
+    # persist times to disk
+    try:
+        with open(f"{MODEL_DIR}/stacking_times.json", "w") as fh:
+            json.dump(times, fh, indent=2)
+        print(f">>> Stacking times saved to {MODEL_DIR}/stacking_times.json")
+    except Exception as e:
+        print(f">>> warning: failed to save stacking times -> {e}")
+
+    return oof_preds, times
+
+
+# Example usage (commented):
+# base_models = ["efficientnet_b3", "resnet18", "mobilenet"]
+# oof = kfold_stacking(base_models, n_splits=5, device=DEVICE, epochs=40, meta_epochs=25)
+
+def hero_train_ensemble(model_name, train_loader, val_loader=None, device=DEVICE, epochs=40,
+                        use_amp=True, initial_state_dict=None, train_indices=None,
+                        save_path=None):
     """
     Stable training loop for ensemble models.
     Separate from hero_train because ensemble models:
@@ -3060,7 +3615,10 @@ def hero_train_ensemble(model_name, train_loader, val_loader, device, epochs=40,
     print(f"\n===== Training Ensemble: {model_name} =====")
 
     model = build_model(model_name).to(device)
-    class_weights = compute_class_weights(y, train_idx, NUM_CLASSES).to(device)
+    if initial_state_dict is not None:
+        model.load_state_dict(initial_state_dict)
+    weight_indices = train_indices if train_indices is not None else train_idx
+    class_weights = compute_class_weights(y, weight_indices, NUM_CLASSES).to(device)
 
     if torch.cuda.device_count() > 1:
         model = nn.DataParallel(model)
@@ -3129,6 +3687,42 @@ def hero_train_ensemble(model_name, train_loader, val_loader, device, epochs=40,
         max_lr    = [1e-5, 1e-3]
         clip_norm = 0.5   # tighter — transformer gradients can spike
         patience  = 20
+
+    elif isinstance(base_model, FeatureFusionEnsemble):
+
+        transformer_params = list(base_model.transformer.parameters())
+
+        other_params = (
+            list(base_model.proj1.parameters())
+            + list(base_model.proj2.parameters())
+            + list(base_model.proj3.parameters())
+            + list(base_model.attn_pool.parameters())
+            + list(base_model.classifier.parameters())
+        )
+
+        optimizer = torch.optim.AdamW(
+            [
+                {
+                    "params": transformer_params,
+                    "lr": 5e-4,
+                    "weight_decay": 1e-3
+                },
+                {
+                    "params": other_params,
+                    "lr": 1e-3,
+                    "weight_decay": 1e-2
+                }
+            ]
+        )
+
+        max_lr = [5e-4, 1e-3]
+
+        # Transformer gradients may spike
+        clip_norm = 0.5
+
+        # Frozen backbone + small head usually converges quickly
+        patience = 20
+        
     else:
         raise ValueError(f"hero_train_ensemble does not support {model_name}")
 
@@ -3167,7 +3761,7 @@ def hero_train_ensemble(model_name, train_loader, val_loader, device, epochs=40,
                 else:
                     ema_v.copy_(ema_v * decay + model_v * (1.0 - decay))
 
-    save_path = f"{MODEL_DIR}/{model_name}_best.pth"
+    save_path = save_path if save_path is not None else f"{MODEL_DIR}/{model_name}_best.pth"
     best_state, best_val_acc = None, 0.0
     es_best_acc, es_counter  = 0.0, 0
     history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
@@ -3218,70 +3812,104 @@ def hero_train_ensemble(model_name, train_loader, val_loader, device, epochs=40,
         train_acc  = correct   / max(total, 1)
 
         # ── Validation ─────────────────────────────────────────────────
-        ema_model.eval()
         val_loss_sum, v_correct, v_total = 0.0, 0, 0
 
-        with torch.no_grad():
-            for x, y_batch in tqdm(val_loader, desc=f"Val E{epoch+1}", leave=False):
-                x, y_batch = x.to(device), y_batch.to(device)
-                logits = ema_model(x)
-                logits = torch.nan_to_num(logits, nan=0.0, posinf=50.0, neginf=-50.0)
-                v_loss = criterion(logits, y_batch).item()
-                if math.isfinite(v_loss):
-                    val_loss_sum += v_loss * x.size(0)
-                v_correct += (logits.argmax(dim=1) == y_batch).sum().item()
-                v_total   += y_batch.size(0)
+        if val_loader is not None:
+            ema_model.eval()
+            with torch.no_grad():
+                for x, y_batch in tqdm(val_loader, desc=f"Val E{epoch+1}", leave=False):
+                    x, y_batch = x.to(device), y_batch.to(device)
+                    logits = ema_model(x)
+                    logits = torch.nan_to_num(logits, nan=0.0, posinf=50.0, neginf=-50.0)
+                    v_loss = criterion(logits, y_batch).item()
+                    if math.isfinite(v_loss):
+                        val_loss_sum += v_loss * x.size(0)
+                    v_correct += (logits.argmax(dim=1) == y_batch).sum().item()
+                    v_total   += y_batch.size(0)
 
-        val_loss = val_loss_sum / max(v_total, 1)
-        val_acc  = v_correct   / max(v_total, 1)
+            val_loss = val_loss_sum / max(v_total, 1)
+            val_acc  = v_correct   / max(v_total, 1)
 
-        history["train_loss"].append(train_loss)
-        history["val_loss"].append(val_loss)
-        history["train_acc"].append(train_acc)
-        history["val_acc"].append(val_acc)
+            history["train_loss"].append(train_loss)
+            history["val_loss"].append(val_loss)
+            history["train_acc"].append(train_acc)
+            history["val_acc"].append(val_acc)
 
-        print(f"[{model_name}] Epoch {epoch+1} | "
-              f"Train loss={train_loss:.4f} acc={train_acc:.4f} | "
-              f"Val loss={val_loss:.4f} acc={val_acc:.4f}")
+            print(f"[{model_name}] Epoch {epoch+1} | "
+                  f"Train loss={train_loss:.4f} acc={train_acc:.4f} | "
+                  f"Val loss={val_loss:.4f} acc={val_acc:.4f}")
 
-        # Save on new best
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            best_state   = {k: v.cpu() for k, v in ema_model.state_dict().items()}
-            torch.save(clean_state_dict(best_state), save_path)
-            print(f"  >>> New best: {best_val_acc:.4f} — saved to {save_path}")
+            # Save on new best
+            if val_acc > best_val_acc:
+                best_val_acc = val_acc
+                best_state   = {k: v.cpu() for k, v in ema_model.state_dict().items()}
+                torch.save(clean_state_dict(best_state), save_path)
+                print(f"  >>> New best: {best_val_acc:.4f} — saved to {save_path}")
 
-        # Collapse guard
-        if val_acc < 0.4 and best_state is not None:
-            print("  !!! Collapse — restoring best weights")
-            ema_model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-            es_counter = 0
-            continue
+            # Collapse guard
+            if val_acc < 0.4 and best_state is not None:
+                print("  !!! Collapse — restoring best weights")
+                ema_model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+                es_counter = 0
+                continue
 
-        # Early stopping
-        if val_acc > es_best_acc + 1e-4:
-            es_best_acc = val_acc
-            es_counter  = 0
+            # Early stopping
+            if val_acc > es_best_acc + 1e-4:
+                es_best_acc = val_acc
+                es_counter  = 0
+            else:
+                es_counter += 1
+                print(f"  [early_stop] {es_counter}/{patience} (best={es_best_acc:.4f})")
+                if es_counter >= patience:
+                    print(">>> Early stopping triggered")
+                    break
         else:
-            es_counter += 1
-            print(f"  [early_stop] {es_counter}/{patience} (best={es_best_acc:.4f})")
-            if es_counter >= patience:
-                print(">>> Early stopping triggered")
-                break
+            val_loss = 0.0
+            val_acc = 0.0
+            history["train_loss"].append(train_loss)
+            history["val_loss"].append(val_loss)
+            history["train_acc"].append(train_acc)
+            history["val_acc"].append(val_acc)
+            print(f"[{model_name}] Epoch {epoch+1} | Train loss={train_loss:.4f} acc={train_acc:.4f} | no val")
+
+    if val_loader is None and best_state is None:
+        best_state = {k: v.cpu() for k, v in ema_model.state_dict().items()}
+        torch.save(clean_state_dict(best_state), save_path)
+        print(f">>> Final model saved to {save_path}")
 
     return best_state, val_loss, best_val_acc, history
 
 model_names = [
-    # "landslide_efficientnet_3",
-    # "landslide_efficientnet_2",
-    # "landslide_efficientnet",
     "resnet18",
     "mobilenet",
     "efficientnet_b3",
-    # "boosted_transformer",
-    # "weighted_ensembled",
     "stack_ensembled",
+    "lrsenet"
 ]
+
+# ---- Run K-fold stacking for base models (resnet18, mobilenet, efficientnet_b3)
+# This will generate OOF logits, train the meta-classifier, and assemble
+# the stacked ensemble from the best K-fold checkpoint for each base model.
+# Use the same ordering as StackedEnsemble.forward():
+# efficientnet_b3, resnet18, mobilenet
+base_models_for_stack = ["efficientnet_b3", "resnet18", "mobilenet"]
+
+# Only run stacking if all base models are present in the requested list
+if all(m in model_names for m in base_models_for_stack):
+    print(">>> Starting K-fold stacking pipeline for base models...")
+    oof, stacking_times = kfold_stacking(
+        base_models_for_stack,
+        n_splits=5,
+        device=DEVICE,
+        epochs=EPOCHS,
+        meta_epochs=25,
+        retrain_final=True,
+        retrain_epochs=20,
+    )
+    print(f">>> Stacking times: {stacking_times}")
+    # remove base models + stacked ensemble from the main training loop — they've been handled
+    model_names = [m for m in model_names if m not in (base_models_for_stack + ["stack_ensembled"])]
+    print(f">>> K-fold stacking complete. Remaining models to train: {model_names}")
 
 all_results = {}
 model_histories = {}
@@ -3321,7 +3949,7 @@ for model_name in model_names:
 
     # -------- TRAIN --------
 
-    ensemble_models = {"stack_ensembled", "weighted_ensembled", "boosted_transformer"}
+    ensemble_models = {"stack_ensembled", "weighted_ensembled", "boosted_transformer", "lrsenet"}
 
     if model_name in ensemble_models:
         best_state, val_loss, val_acc, history = hero_train_ensemble(
@@ -3368,3 +3996,53 @@ for model_name, m_train_time in train_time.items():
 
 print(model_histories)
 print(model_names)
+
+# --- Print stacking timing summary if available ---
+try:
+    if 'stacking_times' in globals():
+        st = stacking_times
+    elif 'stacking_times' in locals():
+        st = stacking_times
+    else:
+        st = None
+except Exception:
+    st = None
+
+if st:
+    meta_t = st.get('meta')
+    assembly_t = st.get('assembly')
+    models_t = st.get('models', {})
+    oof_t = st.get('oof', {})
+
+    print('\n=== Stacking timing summary ===')
+    if meta_t is not None:
+        print(f"Meta training time: {meta_t:.2f}s")
+    if oof_t:
+        print('\nOOF training times per base model:')
+        for mn, folds in oof_t.items():
+            if isinstance(folds, (list, tuple)) and folds and isinstance(folds[0], dict):
+                fold_str = ', '.join([f"{f['time']:.2f}s" for f in folds])
+                total_oof = sum(f['time'] for f in folds)
+            else:
+                try:
+                    fold_str = ', '.join([f"{float(f):.2f}s" for f in folds])
+                    total_oof = sum(float(f) for f in folds)
+                except Exception:
+                    fold_str = str(folds)
+                    total_oof = None
+            if total_oof is not None:
+                print(f"  {mn}: folds = [{fold_str}]  total = {total_oof:.2f}s")
+            else:
+                print(f"  {mn}: folds = [{fold_str}]")
+    if assembly_t is not None:
+        print(f"Stack assembly time: {assembly_t:.2f}s")
+    lrsenet_t = st.get('assembly_lrsenet')
+    if lrsenet_t is not None:
+        print(f"lrsenet assembly time: {lrsenet_t:.2f}s")
+    if models_t:
+        for mn, tt in models_t.items():
+            print(f"Full retrain time - {mn}: {tt:.2f}s")
+        total_full = sum(models_t.values())
+        print(f"Total full retrain time (all base models): {total_full:.2f}s")
+else:
+    print('\nNo stacking timing information available.')
